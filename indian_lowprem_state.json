@@ -1,6 +1,6 @@
 {
   "active_date": "2026-12-03",
-  "options_sent_today": 0,
+  "options_sent_today": 1,
   "fund_cache": {
     "BAJAJFINSV.NS": {
       "ok": true,
@@ -16,5 +16,6 @@
     }
   },
   "FAST_BAJAJFINSV.NS": 1796282490.452083,
-  "SWING_JIOFIN.NS": 1796282490.452083
+  "SWING_JIOFIN.NS": 1796282490.452083,
+  "last_option_ts": 1796283013.177355
 }
