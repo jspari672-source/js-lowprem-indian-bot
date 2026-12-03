@@ -1,0 +1,20 @@
+{
+  "active_date": "2026-12-03",
+  "options_sent_today": 0,
+  "fund_cache": {
+    "BAJAJFINSV.NS": {
+      "ok": true,
+      "pe": "28.2",
+      "roe": "15.2%",
+      "ts": 1796282505.435521
+    },
+    "JIOFIN.NS": {
+      "ok": true,
+      "pe": "84.9",
+      "roe": "1.3%",
+      "ts": 1796282505.659973
+    }
+  },
+  "FAST_BAJAJFINSV.NS": 1796282490.452083,
+  "SWING_JIOFIN.NS": 1796282490.452083
+}
