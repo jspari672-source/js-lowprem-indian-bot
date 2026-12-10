@@ -2,9 +2,9 @@ name: Run Low-Premium Indian Algo Bot
 
 on:
   schedule:
-    # ~8:30 AM IST se ~3:45 PM IST tak har 15 min (UTC 03:00 - 10:15)
+    # Monday se Friday har 15 minute mein chalega (Live Market: 9:15 AM - 3:30 PM IST)
     - cron: '*/15 3-10 * * 1-5'
-  workflow_dispatch:
+  workflow_dispatch: # Manual test karne ke liye button
 
 permissions:
   contents: write
@@ -25,16 +25,9 @@ jobs:
       - name: Install Dependencies
         run: |
           pip install --upgrade pip
-          pip install pandas numpy requests smartapi-python pyotp yfinance
+          pip install yfinance pandas numpy requests smartapi-python pyotp logzero websocket-client
 
       - name: Run Indian Algo Bot
-        env:
-          ANGEL_API_KEY: ${{ secrets.ANGEL_API_KEY }}
-          ANGEL_CLIENT_ID: ${{ secrets.ANGEL_CLIENT_ID }}
-          ANGEL_PASSWORD: ${{ secrets.ANGEL_PASSWORD }}
-          ANGEL_TOTP_SECRET: ${{ secrets.ANGEL_TOTP_SECRET }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python bot.py
 
       - name: Save Bot State (Cooldown Memory)
