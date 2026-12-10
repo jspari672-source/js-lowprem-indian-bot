@@ -302,6 +302,9 @@ class ProOptionsBot:
         elif sr_sm["near_support"] and is_bull and option_ltp <= self.high_prem_range[1]:
             opt_type = "CE" if option_ltp <= 15 else "PE"
 
+        if strike_label.endswith(("CE", "PE")) and not strike_label.endswith(opt_type):
+            return {"status": "NO CONFIRMED SIGNAL"}
+
         trade_plan = self.decide_option_action(
             option_type=opt_type,
             premium=option_ltp,
@@ -314,7 +317,7 @@ class ProOptionsBot:
             "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "spot_price": round(float(ind_df.iloc[-1]["close"]), 2),
             "market_bias": conf["direction"],
-            "instrument": f"{strike_label} {opt_type} ({trade_plan['moneyness']})".strip(),
+            "instrument": f"{strike_label} ({trade_plan['moneyness']})".strip(),
             "action": trade_plan["action"],
             "premium_zone": trade_plan["premium_zone"],
             "entry_premium": trade_plan["entry_premium"],
