@@ -1,6 +1,7 @@
 import os
+import sys
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import numpy as np
 import pandas as pd
 import pyotp
@@ -18,9 +19,15 @@ TELEGRAM_BOT_TOKEN = (
 ).strip()
 TELEGRAM_CHAT_ID = (os.getenv("TELEGRAM_CHAT_ID") or "8614440597").strip()
 
+IST = timezone(timedelta(hours=5, minutes=30))
+
 INSTRUMENT_MASTER_URL = (
     "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json"
 )
+
+
+def now_ist() -> datetime:
+    return datetime.now(IST)
 
 
 def send_telegram_message(text: str, bot_token: str = TELEGRAM_BOT_TOKEN, chat_id: str = TELEGRAM_CHAT_ID) -> bool:
@@ -51,8 +58,8 @@ def format_signal_for_telegram(sig: dict) -> str:
         f"Spot: {sig.get('spot_price')} | Bias: {sig.get('market_bias')}\n"
         f"Contract: {sig.get('instrument')}\n"
         f"Action: {sig.get('action')} ({sig.get('premium_zone')})\n"
-        f"Entry: {sig.get('entry_premium')} | SL: {sig.get('stop_loss')}\n"
-        f"Target 1: {sig.get('target_1')} | Target 2: {sig.get('target_2')}\n"
+        f"Entry: ₹{sig.get('entry_premium')} | SL: ₹{sig.get('stop_loss')}\n"
+        f"Target 1: ₹{sig.get('target_1')} | Target 2: ₹{sig.get('target_2')}\n"
         f"Confirmations: {sig.get('confirmation_score')}\n"
         f"Reasons: {reasons_text}\n"
         f"Logic: {sig.get('logic')}"
@@ -64,7 +71,7 @@ class ProOptionsBot:
         self,
         low_prem_range=(6.0, 10.0),
         high_prem_range=(10.0, 30.0),
-        min_confirmations=5,
+        min_confirmations=4,
     ):
         self.low_prem_range = low_prem_range
         self.high_prem_range = high_prem_range
@@ -108,8 +115,8 @@ class ProOptionsBot:
 
         body = abs(last_row["close"] - last_row["open"])
         candle_range = max(last_row["high"] - last_row["low"], 1e-6)
-        strong_body = (body / candle_range) >= 0.60
-        high_vol = last_row["vol_ratio"] >= 1.5
+        strong_body = (body / candle_range) >= 0.55
+        high_vol = pd.notna(last_row["vol_ratio"]) and last_row["vol_ratio"] >= 1.35
 
         smart_money_bias = "NEUTRAL"
         sm_reasons = []
@@ -162,9 +169,9 @@ class ProOptionsBot:
         elif row["close"] < row["ema_200"]:
             bear_checks.append("Below 200 EMA")
 
-        if 52 <= row["rsi"] <= 75 and row["rsi"] > prev["rsi"]:
+        if 50 <= row["rsi"] <= 75 and row["rsi"] >= prev["rsi"]:
             bull_checks.append(f"RSI Bullish ({row['rsi']:.1f})")
-        elif 25 <= row["rsi"] <= 48 and row["rsi"] < prev["rsi"]:
+        elif 25 <= row["rsi"] <= 50 and row["rsi"] <= prev["rsi"]:
             bear_checks.append(f"RSI Bearish ({row['rsi']:.1f})")
 
         if row["macd"] > row["macd_signal"] and row["macd_hist"] > 0:
@@ -172,17 +179,17 @@ class ProOptionsBot:
         elif row["macd"] < row["macd_signal"] and row["macd_hist"] < 0:
             bear_checks.append("MACD Bearish")
 
-        if row["close"] > row["bb_mid"] and prev["close"] <= prev["bb_mid"]:
-            bull_checks.append("BB Mid Breakout Up")
-        elif row["close"] < row["bb_mid"] and prev["close"] >= prev["bb_mid"]:
-            bear_checks.append("BB Mid Breakdown Down")
+        if row["close"] > row["bb_mid"]:
+            bull_checks.append("Above BB Mid")
+        elif row["close"] < row["bb_mid"]:
+            bear_checks.append("Below BB Mid")
 
         if sr_sm["near_support"] and row["close"] > row["open"]:
             bull_checks.append("Support Bounce")
         if sr_sm["near_resistance"] and row["close"] < row["open"]:
             bear_checks.append("Resistance Rejection")
 
-        if sr_sm["vol_ratio"] >= 1.5:
+        if sr_sm["vol_ratio"] >= 1.35:
             if row["close"] > row["open"]:
                 bull_checks.append(f"Volume Spike ({sr_sm['vol_ratio']}x)")
             elif row["close"] < row["open"]:
@@ -297,11 +304,6 @@ class ProOptionsBot:
         is_bear = conf["direction"] == "BEARISH"
         opt_type = conf["option_type"]
 
-        if sr_sm["near_resistance"] and is_bear and option_ltp <= self.high_prem_range[1]:
-            opt_type = "PE" if option_ltp <= 15 else "CE"
-        elif sr_sm["near_support"] and is_bull and option_ltp <= self.high_prem_range[1]:
-            opt_type = "CE" if option_ltp <= 15 else "PE"
-
         if strike_label.endswith(("CE", "PE")) and not strike_label.endswith(opt_type):
             return {"status": "NO CONFIRMED SIGNAL"}
 
@@ -314,7 +316,7 @@ class ProOptionsBot:
 
         return {
             "status": "CONFIRMED SIGNAL",
-            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "timestamp": now_ist().strftime("%Y-%m-%d %H:%M:%S IST"),
             "spot_price": round(float(ind_df.iloc[-1]["close"]), 2),
             "market_bias": conf["direction"],
             "instrument": f"{strike_label} ({trade_plan['moneyness']})".strip(),
@@ -373,8 +375,8 @@ class AngelSmartTrader:
         nearest_expiry = df["expiry_dt"].iloc[0]
         return df[df["expiry_dt"] == nearest_expiry].reset_index(drop=True)
 
-    def get_candles(self, days_back: int = 12) -> pd.DataFrame:
-        to_dt = datetime.now()
+    def get_candles(self, days_back: int = 18) -> pd.DataFrame:
+        to_dt = now_ist()
         from_dt = to_dt - timedelta(days=days_back)
         params = {
             "exchange": self.index_exchange,
@@ -398,17 +400,39 @@ class AngelSmartTrader:
         candidates = self.master_df[
             (self.master_df["strike_price"] >= spot_price - window)
             & (self.master_df["strike_price"] <= spot_price + window)
-        ]
+        ].copy()
+
+        if candidates.empty:
+            return []
+
+        tokens = [str(t) for t in candidates["token"].tolist()][:45]
+        ltp_map = {}
+
+        # Single Bulk LTP API Call (Angel One rate-limit se bachne ke liye)
+        try:
+            bulk = self.smart.getMarketData("LTP", {self.opt_exchange: tokens})
+            fetched = ((bulk or {}).get("data") or {}).get("fetched") or []
+            for item in fetched:
+                tok = str(item.get("symbolToken", ""))
+                ltp_val = float(item.get("ltp", 0.0))
+                if tok and ltp_val > 0:
+                    ltp_map[tok] = ltp_val
+        except Exception as exc:
+            print(f"⚠️ Bulk LTP fallback: {exc}")
 
         matched = []
         for _, row in candidates.iterrows():
             sym = str(row["symbol"])
             tok = str(row["token"])
-            try:
-                q = self.smart.ltpData(self.opt_exchange, sym, tok)
-                ltp = float((q or {}).get("data", {}).get("ltp", 0.0))
-            except Exception:
-                continue
+            ltp = ltp_map.get(tok, 0.0)
+
+            if ltp <= 0 and not ltp_map:
+                try:
+                    time.sleep(0.35)
+                    q = self.smart.ltpData(self.opt_exchange, sym, tok)
+                    ltp = float((q or {}).get("data", {}).get("ltp", 0.0))
+                except Exception:
+                    continue
 
             if min_prem <= ltp <= max_prem:
                 opt_side = "CE" if sym.endswith("CE") else ("PE" if sym.endswith("PE") else "")
@@ -424,6 +448,38 @@ class AngelSmartTrader:
         return matched
 
 
+def run_once(trader: AngelSmartTrader, bot: ProOptionsBot, last_alert=None):
+    df = trader.get_candles(days_back=18)
+    spot = float(df.iloc[-1]["close"])
+    options = trader.find_matching_options(spot_price=spot, min_prem=6.0, max_prem=30.0)
+    print(f"[{now_ist().strftime('%H:%M:%S IST')}] Spot: {spot:.2f} | Matching (₹6-₹30) strikes: {len(options)}")
+
+    best_signals = {}
+    for opt in options:
+        sig = bot.generate_signal(
+            df=df,
+            option_ltp=opt["ltp"],
+            pcr=1.0,
+            oi_shift="NEUTRAL",
+            strike_label=opt["symbol"],
+        )
+        if sig["status"] == "CONFIRMED SIGNAL":
+            zone = sig["premium_zone"]
+            if zone not in best_signals:
+                best_signals[zone] = sig
+
+    for zone, sig in best_signals.items():
+        key = (sig["instrument"], sig["action"], zone, round(spot, 0))
+        if key != last_alert:
+            last_alert = key
+            print("\n✅ CONFIRMED SIGNAL:")
+            for k, v in sig.items():
+                print(f"  {k}: {v}")
+            send_telegram_message(format_signal_for_telegram(sig))
+
+    return last_alert
+
+
 def main():
     trader = AngelSmartTrader(
         api_key=API_KEY,
@@ -436,36 +492,19 @@ def main():
         opt_exchange="NFO",
         interval="FIVE_MINUTE",
     )
-    bot = ProOptionsBot(low_prem_range=(6.0, 10.0), high_prem_range=(10.0, 30.0), min_confirmations=5)
+    bot = ProOptionsBot(low_prem_range=(6.0, 10.0), high_prem_range=(10.0, 30.0), min_confirmations=4)
     last_alert = None
+
+    if "--once" in sys.argv:
+        run_once(trader, bot, last_alert)
+        return
 
     send_telegram_message(f"🤖 Angel One ProOptionsBot online for {trader.index_name}!")
     print("🚀 Angel One Live Bot + Telegram Alert chal raha hai...")
 
     while True:
         try:
-            df = trader.get_candles(days_back=12)
-            spot = float(df.iloc[-1]["close"])
-            options = trader.find_matching_options(spot_price=spot, min_prem=6.0, max_prem=30.0)
-
-            for opt in options:
-                sig = bot.generate_signal(
-                    df=df,
-                    option_ltp=opt["ltp"],
-                    pcr=1.0,
-                    oi_shift="NEUTRAL",
-                    strike_label=opt["symbol"],
-                )
-                if sig["status"] == "CONFIRMED SIGNAL":
-                    key = (sig["instrument"], sig["action"], sig["premium_zone"], round(spot, 0))
-                    if key != last_alert:
-                        last_alert = key
-                        print("\n✅ CONFIRMED SIGNAL:")
-                        for k, v in sig.items():
-                            print(f"  {k}: {v}")
-                        send_telegram_message(format_signal_for_telegram(sig))
-
-            print(f"[{datetime.now().strftime('%H:%M:%S')}] Spot: {spot:.2f} | Matching (6-30) strikes: {len(options)}")
+            last_alert = run_once(trader, bot, last_alert)
         except KeyboardInterrupt:
             send_telegram_message("🛑 Angel One ProOptionsBot band kar diya gaya.")
             print("\n🛑 Bot band kar diya gaya.")
