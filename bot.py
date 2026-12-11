@@ -1,6 +1,8 @@
 import os
 import sys
+import json
 import time
+from pathlib import Path
 from datetime import datetime, timedelta, timezone
 import numpy as np
 import pandas as pd
@@ -21,6 +23,7 @@ TELEGRAM_BOT_TOKEN = (
 TELEGRAM_CHAT_ID = (os.getenv("TELEGRAM_CHAT_ID") or "8614440597").strip()
 
 IST = timezone(timedelta(hours=5, minutes=30))
+STATE_FILE = Path(__file__).resolve().parent / "indian_lowprem_state.json"
 
 INSTRUMENT_MASTER_URL = (
     "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json"
@@ -29,6 +32,22 @@ INSTRUMENT_MASTER_URL = (
 
 def now_ist() -> datetime:
     return datetime.now(IST)
+
+
+def load_state() -> dict:
+    if STATE_FILE.exists():
+        try:
+            return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {"last_signal_ts": 0, "last_status_ts": 0, "last_signal_key": ""}
+
+
+def save_state(state: dict):
+    try:
+        STATE_FILE.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    except Exception:
+        pass
 
 
 def send_telegram_message(text: str, bot_token: str = TELEGRAM_BOT_TOKEN, chat_id: str = TELEGRAM_CHAT_ID) -> bool:
@@ -53,36 +72,38 @@ def send_telegram_message(text: str, bot_token: str = TELEGRAM_BOT_TOKEN, chat_i
 
 def format_signal_for_telegram(sig: dict) -> str:
     reasons_text = ", ".join(sig.get("reasons", []))
+    strikes_block = "\n".join(sig.get("strike_plans", []))
     return (
-        f"🚨 CONFIRMED OPTIONS SIGNAL 🚨\n"
-        f"Time: {sig.get('timestamp')}\n"
-        f"Spot: {sig.get('spot_price')} | Bias: {sig.get('market_bias')}\n"
-        f"Contract: {sig.get('instrument')}\n"
-        f"Action: {sig.get('action')} ({sig.get('premium_zone')})\n"
-        f"Entry: ₹{sig.get('entry_premium')} | SL: ₹{sig.get('stop_loss')}\n"
-        f"Target 1: ₹{sig.get('target_1')} | Target 2: ₹{sig.get('target_2')}\n"
-        f"Confirmations: {sig.get('confirmation_score')}\n"
-        f"Reasons: {reasons_text}\n"
-        f"Logic: {sig.get('logic')}"
+        f"🚨 ADVANCE PRO OPTIONS CONFIRMED SIGNAL 🚨\n"
+        f"⏰ Time: {sig.get('timestamp')}\n"
+        f"📊 Nifty Spot: {sig.get('spot_price')} | Bias: {sig.get('market_bias')} ({sig.get('option_type')})\n"
+        f"🧭 15m Trend: {sig.get('htf_trend')} | 5m Score: {sig.get('confirmation_score')}\n"
+        f"🛡️ Support: {sig.get('support')} | 🚧 Resistance: {sig.get('resistance')}\n\n"
+        f"🎯 STRIKE PLANS (OTM + ATM + ITM):\n"
+        f"{strikes_block}\n\n"
+        f"📐 Confirmations: {reasons_text}\n"
+        f"💡 Strategy: {sig.get('logic')}"
     )
 
 
 class ProOptionsBot:
     def __init__(
         self,
-        low_prem_range=(6.0, 10.0),
-        high_prem_range=(10.0, 30.0),
-        min_confirmations=4,
+        otm_range=(6.0, 30.0),
+        atm_range=(70.0, 175.0),
+        itm_range=(175.0, 350.0),
+        min_confirmations=3,
     ):
-        self.low_prem_range = low_prem_range
-        self.high_prem_range = high_prem_range
+        self.otm_range = otm_range
+        self.atm_range = atm_range
+        self.itm_range = itm_range
         self.min_confirmations = min_confirmations
 
     def compute_indicators(self, df: pd.DataFrame) -> pd.DataFrame:
         df = df.copy()
         close = df["close"]
 
-        for period in [8, 20, 50, 200]:
+        for period in [9, 21, 50, 200]:
             df[f"ema_{period}"] = close.ewm(span=period, adjust=False).mean()
 
         delta = close.diff()
@@ -108,7 +129,35 @@ class ProOptionsBot:
 
         return df
 
-    def analyze_sr_and_smart_money(self, df: pd.DataFrame, pcr: float = 1.0, oi_shift: str = "NEUTRAL") -> dict:
+    def get_15m_bias(self, df_5m: pd.DataFrame) -> str:
+        """5m data ko 15m me resample karke Higher Timeframe trend confirm karein"""
+        if "timestamp" not in df_5m.columns:
+            return "NEUTRAL"
+        temp = df_5m.copy()
+        temp["timestamp"] = pd.to_datetime(temp["timestamp"])
+        temp = temp.set_index("timestamp")
+        df_15 = temp.resample("15min").agg({
+            "open": "first",
+            "high": "max",
+            "low": "min",
+            "close": "last",
+            "volume": "sum",
+        }).dropna()
+
+        if len(df_15) < 25:
+            return "NEUTRAL"
+
+        ema9 = df_15["close"].ewm(span=9, adjust=False).mean().iloc[-1]
+        ema21 = df_15["close"].ewm(span=21, adjust=False).mean().iloc[-1]
+        last_close = df_15["close"].iloc[-1]
+
+        if last_close > ema21 and ema9 > ema21:
+            return "BULLISH"
+        if last_close < ema21 and ema9 < ema21:
+            return "BEARISH"
+        return "NEUTRAL"
+
+    def analyze_sr_and_smart_money(self, df: pd.DataFrame) -> dict:
         recent = df.tail(25)
         support = float(recent["low"].min())
         resistance = float(recent["high"].max())
@@ -116,20 +165,18 @@ class ProOptionsBot:
 
         body = abs(last_row["close"] - last_row["open"])
         candle_range = max(last_row["high"] - last_row["low"], 1e-6)
-        strong_body = (body / candle_range) >= 0.55
-        high_vol = pd.notna(last_row["vol_ratio"]) and last_row["vol_ratio"] >= 1.35
+        strong_body = (body / candle_range) >= 0.52
+        high_vol = pd.notna(last_row["vol_ratio"]) and last_row["vol_ratio"] >= 1.25
 
         smart_money_bias = "NEUTRAL"
         sm_reasons = []
 
-        if strong_body and high_vol and last_row["close"] > last_row["open"]:
-            if last_row["close"] > last_row["ema_20"] or pcr >= 1.15:
-                smart_money_bias = "BULLISH"
-                sm_reasons.append("Bullish Smart Money Candle + Volume Spike")
-        elif strong_body and high_vol and last_row["close"] < last_row["open"]:
-            if last_row["close"] < last_row["ema_20"] or pcr <= 0.85:
-                smart_money_bias = "BEARISH"
-                sm_reasons.append("Bearish Smart Money Candle + Volume Spike")
+        if strong_body and high_vol and last_row["close"] > last_row["open"] and last_row["close"] > last_row["ema_21"]:
+            smart_money_bias = "BULLISH"
+            sm_reasons.append("Smart Money Bullish Candle + Volume")
+        elif strong_body and high_vol and last_row["close"] < last_row["open"] and last_row["close"] < last_row["ema_21"]:
+            smart_money_bias = "BEARISH"
+            sm_reasons.append("Smart Money Bearish Candle + Volume")
 
         near_support = abs(last_row["close"] - support) / max(support, 1) <= 0.0035
         near_resistance = abs(resistance - last_row["close"]) / max(resistance, 1) <= 0.0035
@@ -144,182 +191,171 @@ class ProOptionsBot:
             "vol_ratio": round(float(last_row["vol_ratio"]), 2) if pd.notna(last_row["vol_ratio"]) else 0.0,
         }
 
-    def get_confirmed_direction(self, df: pd.DataFrame, sr_sm: dict) -> dict:
+    def get_confirmed_direction(self, df: pd.DataFrame, sr_sm: dict, htf_bias: str) -> dict:
         row = df.iloc[-1]
         prev = df.iloc[-2]
 
         bull_checks = []
         bear_checks = []
 
-        if row["ema_8"] > row["ema_20"] > row["ema_50"]:
-            bull_checks.append("EMA Alignment (8>20>50)")
-        elif row["ema_8"] < row["ema_20"] < row["ema_50"]:
-            bear_checks.append("EMA Alignment (8<20<50)")
+        # 1. EMA Alignment (9 > 21 > 50)
+        if row["ema_9"] > row["ema_21"] > row["ema_50"]:
+            bull_checks.append("EMA 9>21>50")
+        elif row["ema_9"] < row["ema_21"] < row["ema_50"]:
+            bear_checks.append("EMA 9<21<50")
 
+        # 2. 200 EMA Long Term Trend
         if row["close"] > row["ema_200"]:
             bull_checks.append("Above 200 EMA")
         elif row["close"] < row["ema_200"]:
             bear_checks.append("Below 200 EMA")
 
-        if 50 <= row["rsi"] <= 75 and row["rsi"] >= prev["rsi"]:
+        # 3. RSI Momentum
+        if 52 <= row["rsi"] <= 75 and row["rsi"] >= prev["rsi"]:
             bull_checks.append(f"RSI Bullish ({row['rsi']:.1f})")
-        elif 25 <= row["rsi"] <= 50 and row["rsi"] <= prev["rsi"]:
+        elif 25 <= row["rsi"] <= 48 and row["rsi"] <= prev["rsi"]:
             bear_checks.append(f"RSI Bearish ({row['rsi']:.1f})")
 
+        # 4. MACD Momentum
         if row["macd"] > row["macd_signal"] and row["macd_hist"] > 0:
             bull_checks.append("MACD Bullish")
         elif row["macd"] < row["macd_signal"] and row["macd_hist"] < 0:
             bear_checks.append("MACD Bearish")
 
+        # 5. Bollinger Band Mid Breakout
         if row["close"] > row["bb_mid"]:
             bull_checks.append("Above BB Mid")
         elif row["close"] < row["bb_mid"]:
             bear_checks.append("Below BB Mid")
 
+        # 6. Support / Resistance Action
         if sr_sm["near_support"] and row["close"] > row["open"]:
             bull_checks.append("Support Bounce")
         if sr_sm["near_resistance"] and row["close"] < row["open"]:
             bear_checks.append("Resistance Rejection")
 
-        if sr_sm["vol_ratio"] >= 1.35:
+        # 7. Volume Spike
+        if sr_sm["vol_ratio"] >= 1.25:
             if row["close"] > row["open"]:
-                bull_checks.append(f"Volume Spike ({sr_sm['vol_ratio']}x)")
+                bull_checks.append(f"Volume {sr_sm['vol_ratio']}x")
             elif row["close"] < row["open"]:
-                bear_checks.append(f"Volume Spike ({sr_sm['vol_ratio']}x)")
+                bear_checks.append(f"Volume {sr_sm['vol_ratio']}x")
 
+        # 8. Smart Money Institutional Candle
         if sr_sm["smart_money_bias"] == "BULLISH":
             bull_checks.append("Smart Money Bullish")
         elif sr_sm["smart_money_bias"] == "BEARISH":
             bear_checks.append("Smart Money Bearish")
 
-        if len(bull_checks) >= self.min_confirmations and len(bull_checks) > len(bear_checks):
+        # 15m HTF Bonus Confirmation
+        if htf_bias == "BULLISH":
+            bull_checks.append("15m Trend Bullish")
+        elif htf_bias == "BEARISH":
+            bear_checks.append("15m Trend Bearish")
+
+        if (
+            row["close"] > row["open"]
+            and len(bull_checks) >= self.min_confirmations
+            and len(bull_checks) >= len(bear_checks) + 2
+        ):
             return {
                 "confirmed": True,
                 "direction": "BULLISH",
                 "option_type": "CE",
                 "score": len(bull_checks),
-                "reasons": bull_checks + sr_sm["sm_reasons"],
+                "bull_count": len(bull_checks),
+                "bear_count": len(bear_checks),
+                "reasons": bull_checks,
             }
 
-        if len(bear_checks) >= self.min_confirmations and len(bear_checks) > len(bull_checks):
+        if (
+            row["close"] < row["open"]
+            and len(bear_checks) >= self.min_confirmations
+            and len(bear_checks) >= len(bull_checks) + 2
+        ):
             return {
                 "confirmed": True,
                 "direction": "BEARISH",
                 "option_type": "PE",
                 "score": len(bear_checks),
-                "reasons": bear_checks + sr_sm["sm_reasons"],
+                "bull_count": len(bull_checks),
+                "bear_count": len(bear_checks),
+                "reasons": bear_checks,
             }
 
         return {
             "confirmed": False,
-            "direction": "NO_TRADE",
+            "direction": "SIDEWAYS / CHOPPY",
             "option_type": None,
             "score": max(len(bull_checks), len(bear_checks)),
-            "reasons": ["Insufficient multi-indicator confirmation"],
+            "bull_count": len(bull_checks),
+            "bear_count": len(bear_checks),
+            "reasons": ["Waiting for clean confirmation"],
         }
 
-    def decide_option_action(self, option_type: str, premium: float, confirmed_bull: bool, confirmed_bear: bool) -> dict:
-        low_min, low_max = self.low_prem_range
-        high_min, high_max = self.high_prem_range
+    def build_tier_risk_plan(self, tier_name: str, symbol: str, premium: float) -> str:
+        if "LOW-PREM" in tier_name:
+            sl = round(premium * 0.72, 2)
+            t1 = round(premium * 1.40, 2)
+            t2 = round(premium * 1.85, 2)
+        elif "ATM" in tier_name:
+            sl = round(premium * 0.80, 2)
+            t1 = round(premium * 1.25, 2)
+            t2 = round(premium * 1.55, 2)
+        else:  # ITM
+            sl = round(premium * 0.85, 2)
+            t1 = round(premium * 1.20, 2)
+            t2 = round(premium * 1.45, 2)
 
-        if low_min <= premium <= low_max:
-            zone = "LOW_PREMIUM (6-10)"
-            if (option_type == "CE" and confirmed_bull) or (option_type == "PE" and confirmed_bear):
-                action = "BUY"
-                moneyness = "OTM"
-                logic = "Low Premium (6-10) + Confirmed Momentum -> OTM BUY for fast move with tight SL."
-            else:
-                action = "SELL"
-                moneyness = "OTM"
-                logic = "Low Premium (6-10) without strong breakout -> OTM SELL for decay."
-        elif high_min < premium <= high_max:
-            zone = "HIGH_PREMIUM (10-30)"
-            if (option_type == "CE" and confirmed_bull) or (option_type == "PE" and confirmed_bear):
-                action = "BUY"
-                moneyness = "ATM / ITM"
-                logic = "High Premium (10-30) + Confirmed Trend -> ATM/ITM BUY for strong Delta."
-            else:
-                action = "SELL"
-                moneyness = "ATM / ITM"
-                logic = "High Premium (10-30) at rejection/range -> SELL with strict SL/hedge."
-        else:
-            zone = "OUT_OF_DEFINED_RANGE"
-            action = "WAIT"
-            moneyness = "ATM"
-            logic = f"Premium {premium} is outside configured 6-10 and 10-30 zones."
+        return (
+            f"• {tier_name}: {symbol}\n"
+            f"  Entry: ₹{premium} | SL: ₹{sl} | T1: ₹{t1} | T2: ₹{t2}"
+        )
 
-        if action == "BUY":
-            stop_loss = round(premium * 0.75, 2)
-            target_1 = round(premium * 1.35, 2)
-            target_2 = round(premium * 1.70, 2)
-        elif action == "SELL":
-            stop_loss = round(premium * 1.30, 2)
-            target_1 = round(premium * 0.70, 2)
-            target_2 = round(premium * 0.45, 2)
-        else:
-            stop_loss = target_1 = target_2 = None
-
-        return {
-            "premium_zone": zone,
-            "moneyness": moneyness,
-            "action": action,
-            "entry_premium": premium,
-            "stop_loss": stop_loss,
-            "target_1": target_1,
-            "target_2": target_2,
-            "logic": logic,
-        }
-
-    def generate_signal(
-        self,
-        df: pd.DataFrame,
-        option_ltp: float,
-        pcr: float = 1.0,
-        oi_shift: str = "NEUTRAL",
-        strike_label: str = "",
-    ) -> dict:
+    def generate_signal(self, df: pd.DataFrame, tiered_strikes: dict) -> dict:
         ind_df = self.compute_indicators(df)
-        sr_sm = self.analyze_sr_and_smart_money(ind_df, pcr=pcr, oi_shift=oi_shift)
-        conf = self.get_confirmed_direction(ind_df, sr_sm)
+        htf_bias = self.get_15m_bias(ind_df)
+        sr_sm = self.analyze_sr_and_smart_money(ind_df)
+        conf = self.get_confirmed_direction(ind_df, sr_sm, htf_bias)
+        spot = round(float(ind_df.iloc[-1]["close"]), 2)
 
         if not conf["confirmed"]:
             return {
                 "status": "NO CONFIRMED SIGNAL",
-                "spot_price": round(float(ind_df.iloc[-1]["close"]), 2),
-                "confirmations_found": conf["score"],
-                "required_confirmations": self.min_confirmations,
+                "spot_price": spot,
+                "htf_trend": htf_bias,
+                "support_resistance": sr_sm,
+                "bull_count": conf["bull_count"],
+                "bear_count": conf["bear_count"],
             }
 
-        is_bull = conf["direction"] == "BULLISH"
-        is_bear = conf["direction"] == "BEARISH"
-        opt_type = conf["option_type"]
+        opt_type = conf["option_type"]  # CE or PE
+        side_strikes = tiered_strikes.get(opt_type, [])
 
-        if strike_label.endswith(("CE", "PE")) and not strike_label.endswith(opt_type):
-            return {"status": "NO CONFIRMED SIGNAL"}
+        strike_plans = []
+        for item in side_strikes:
+            strike_plans.append(
+                self.build_tier_risk_plan(item["tier"], item["symbol"], item["ltp"])
+            )
 
-        trade_plan = self.decide_option_action(
-            option_type=opt_type,
-            premium=option_ltp,
-            confirmed_bull=is_bull,
-            confirmed_bear=is_bear,
+        logic = (
+            f"15m ({htf_bias}) + 5m ({conf['score']}/9 checks) aligned -> "
+            f"{opt_type} BUY across OTM Low-Prem (₹6-₹30), ATM & ITM."
         )
 
         return {
             "status": "CONFIRMED SIGNAL",
             "timestamp": now_ist().strftime("%Y-%m-%d %H:%M:%S IST"),
-            "spot_price": round(float(ind_df.iloc[-1]["close"]), 2),
+            "spot_price": spot,
             "market_bias": conf["direction"],
-            "instrument": f"{strike_label} ({trade_plan['moneyness']})".strip(),
-            "action": trade_plan["action"],
-            "premium_zone": trade_plan["premium_zone"],
-            "entry_premium": trade_plan["entry_premium"],
-            "stop_loss": trade_plan["stop_loss"],
-            "target_1": trade_plan["target_1"],
-            "target_2": trade_plan["target_2"],
-            "confirmation_score": f"{conf['score']} checks passed",
+            "option_type": opt_type,
+            "htf_trend": htf_bias,
+            "support": sr_sm["support"],
+            "resistance": sr_sm["resistance"],
+            "confirmation_score": f"{conf['score']}/9 checks passed",
             "reasons": conf["reasons"],
-            "support_resistance": sr_sm,
-            "logic": trade_plan["logic"],
+            "strike_plans": strike_plans,
+            "logic": logic,
         }
 
 
@@ -344,7 +380,6 @@ class AngelSmartTrader:
         self.smart = None
         self.angel_connected = False
 
-        # Safe Angel One Login (Foreign IP block ho to crash na kare)
         try:
             self.smart = SmartConnect(api_key=api_key)
             totp = pyotp.TOTP(totp_secret).now()
@@ -379,7 +414,6 @@ class AngelSmartTrader:
             return pd.DataFrame()
 
     def get_candles(self, days_back: int = 18) -> pd.DataFrame:
-        # 1. Try Angel One Candles first if connected
         if self.angel_connected and self.smart is not None:
             try:
                 to_dt = now_ist()
@@ -401,7 +435,6 @@ class AngelSmartTrader:
             except Exception as exc:
                 print(f"⚠️ Angel candle fallback to Yahoo Finance: {exc}")
 
-        # 2. Reliable Yahoo Finance Live Nifty 5m Data (No IP block)
         yf_symbol = "^NSEI" if self.index_name == "NIFTY" else "^BSESN"
         yf_df = yf.download(yf_symbol, period="10d", interval="5m", progress=False)
         if yf_df is None or yf_df.empty:
@@ -421,20 +454,18 @@ class AngelSmartTrader:
             "close": pd.to_numeric(yf_df["close"], errors="coerce"),
             "volume": pd.to_numeric(yf_df["volume"], errors="coerce").fillna(1000.0),
         })
-        # Agar Nifty index volume 0 ho to candle range se proxy volume banayein
         if (df["volume"] <= 0).all():
             df["volume"] = (df["high"] - df["low"]).clip(lower=1.0) * 1000.0
         return df.dropna().reset_index(drop=True)
 
-    def find_matching_options(self, spot_price: float, min_prem: float = 6.0, max_prem: float = 30.0) -> list[dict]:
-        matched = []
+    def get_tiered_options(self, spot_price: float) -> dict:
+        """OTM Low-Premium (6-30), ATM, aur ITM teeno strikes nikalein"""
         ltp_map = {}
 
         if not self.master_df.empty:
-            window = 1200 if self.index_name in ("NIFTY", "SENSEX") else 2500
             candidates = self.master_df[
-                (self.master_df["strike_price"] >= spot_price - window)
-                & (self.master_df["strike_price"] <= spot_price + window)
+                (self.master_df["strike_price"] >= spot_price - 800)
+                & (self.master_df["strike_price"] <= spot_price + 800)
             ].copy()
 
             if self.angel_connected and self.smart is not None and not candidates.empty:
@@ -451,81 +482,83 @@ class AngelSmartTrader:
                     print(f"⚠️ Angel Bulk LTP skipped: {exc}")
 
             if ltp_map:
-                for _, row in candidates.iterrows():
-                    sym = str(row["symbol"])
-                    tok = str(row["token"])
-                    ltp = ltp_map.get(tok, 0.0)
-                    if min_prem <= ltp <= max_prem:
-                        opt_side = "CE" if sym.endswith("CE") else ("PE" if sym.endswith("PE") else "")
-                        matched.append({
-                            "symbol": sym,
-                            "token": tok,
-                            "strike": float(row["strike_price"]),
-                            "side": opt_side,
-                            "ltp": ltp,
-                        })
-                return matched
+                result = {"CE": [], "PE": []}
+                for side in ["CE", "PE"]:
+                    side_df = candidates[candidates["symbol"].str.endswith(side)].copy()
+                    side_df["ltp"] = side_df["token"].astype(str).map(ltp_map).fillna(0.0)
+                    side_df = side_df[side_df["ltp"] > 0]
 
-        # Fallback: Nearest OTM strikes with ₹8 (Low Prem) & ₹18 (High Prem) zones
-        atm = round(spot_price / 50.0) * 50
+                    otm_low = side_df[(side_df["ltp"] >= 6.0) & (side_df["ltp"] <= 30.0)].sort_values("ltp", ascending=False)
+                    atm_opt = side_df[(side_df["ltp"] > 70.0) & (side_df["ltp"] <= 175.0)].sort_values("ltp")
+                    itm_opt = side_df[(side_df["ltp"] > 175.0) & (side_df["ltp"] <= 350.0)].sort_values("ltp")
+
+                    if not otm_low.empty:
+                        r = otm_low.iloc[0]
+                        result[side].append({"tier": "OTM LOW-PREM (₹6-₹30)", "symbol": r["symbol"], "ltp": float(r["ltp"])})
+                    if not atm_opt.empty:
+                        r = atm_opt.iloc[0]
+                        result[side].append({"tier": "ATM (High Delta)", "symbol": r["symbol"], "ltp": float(r["ltp"])})
+                    if not itm_opt.empty:
+                        r = itm_opt.iloc[0]
+                        result[side].append({"tier": "ITM (Safe Trend)", "symbol": r["symbol"], "ltp": float(r["ltp"])})
+
+                if result["CE"] or result["PE"]:
+                    return result
+
+        # Fallback strikes jab Angel One bulk LTP block ho
+        atm = int(round(spot_price / 50.0) * 50)
         expiry_tag = "WEEKLY"
         if not self.master_df.empty:
             sample_sym = str(self.master_df["symbol"].iloc[0])
             expiry_tag = sample_sym[len(self.index_name):len(self.index_name) + 7]
 
-        fallback_strikes = [
-            (f"{self.index_name}{expiry_tag}{int(atm + 250)}CE", atm + 250, "CE", 18.0),
-            (f"{self.index_name}{expiry_tag}{int(atm + 400)}CE", atm + 400, "CE", 8.0),
-            (f"{self.index_name}{expiry_tag}{int(atm - 250)}PE", atm - 250, "PE", 18.0),
-            (f"{self.index_name}{expiry_tag}{int(atm - 400)}PE", atm - 400, "PE", 8.0),
-        ]
-        for sym, strike, side, est_prem in fallback_strikes:
-            matched.append({
-                "symbol": sym,
-                "token": "0",
-                "strike": float(strike),
-                "side": side,
-                "ltp": est_prem,
-            })
-        return matched
+        return {
+            "CE": [
+                {"tier": "OTM LOW-PREM (₹6-₹30)", "symbol": f"{self.index_name}{expiry_tag}{atm + 350}CE", "ltp": 14.0},
+                {"tier": "ATM (High Delta)", "symbol": f"{self.index_name}{expiry_tag}{atm}CE", "ltp": 125.0},
+                {"tier": "ITM (Safe Trend)", "symbol": f"{self.index_name}{expiry_tag}{atm - 150}CE", "ltp": 220.0},
+            ],
+            "PE": [
+                {"tier": "OTM LOW-PREM (₹6-₹30)", "symbol": f"{self.index_name}{expiry_tag}{atm - 350}PE", "ltp": 14.0},
+                {"tier": "ATM (High Delta)", "symbol": f"{self.index_name}{expiry_tag}{atm}PE", "ltp": 125.0},
+                {"tier": "ITM (Safe Trend)", "symbol": f"{self.index_name}{expiry_tag}{atm + 150}PE", "ltp": 220.0},
+            ],
+        }
 
 
-def run_once(trader: AngelSmartTrader, bot: ProOptionsBot, last_alert=None):
+def run_once(trader: AngelSmartTrader, bot: ProOptionsBot, state: dict):
     df = trader.get_candles(days_back=18)
     spot = float(df.iloc[-1]["close"])
-    options = trader.find_matching_options(spot_price=spot, min_prem=6.0, max_prem=30.0)
-    print(f"[{now_ist().strftime('%H:%M:%S IST')}] Spot: {spot:.2f} | Matching (₹6-₹30) strikes: {len(options)}")
+    tiered_strikes = trader.get_tiered_options(spot_price=spot)
+    sig = bot.generate_signal(df=df, tiered_strikes=tiered_strikes)
+    now_ts = time.time()
 
-    best_signals = {}
-    for opt in options:
-        sig = bot.generate_signal(
-            df=df,
-            option_ltp=opt["ltp"],
-            pcr=1.0,
-            oi_shift="NEUTRAL",
-            strike_label=opt["symbol"],
-        )
-        if sig["status"] == "CONFIRMED SIGNAL":
-            zone = sig["premium_zone"]
-            if zone not in best_signals:
-                best_signals[zone] = sig
+    print(f"[{now_ist().strftime('%H:%M:%S IST')}] Spot: {spot:.2f} | Status: {sig['status']}")
 
-    if not best_signals:
-        ind_df = bot.compute_indicators(df)
-        sr_sm = bot.analyze_sr_and_smart_money(ind_df)
-        conf = bot.get_confirmed_direction(ind_df, sr_sm)
-        print(f"ℹ️ Abhi koi confirmed signal nahi bana (Checks: {conf['score']}/{bot.min_confirmations})")
-
-    for zone, sig in best_signals.items():
-        key = (sig["instrument"], sig["action"], zone, round(spot, 0))
-        if key != last_alert:
-            last_alert = key
-            print("\n✅ CONFIRMED SIGNAL:")
-            for k, v in sig.items():
-                print(f"  {k}: {v}")
+    if sig["status"] == "CONFIRMED SIGNAL":
+        key = f"{sig['option_type']}_{round(spot, -1)}"
+        if key != state.get("last_signal_key") or (now_ts - state.get("last_signal_ts", 0)) > 1500:
+            state["last_signal_key"] = key
+            state["last_signal_ts"] = now_ts
+            state["last_status_ts"] = now_ts
+            print("\n✅ ADVANCE PRO CONFIRMED SIGNAL:")
+            print(format_signal_for_telegram(sig))
             send_telegram_message(format_signal_for_telegram(sig))
-
-    return last_alert
+    else:
+        sr_sm = sig["support_resistance"]
+        print(
+            f"ℹ️ Waiting (15m: {sig['htf_trend']} | Bull: {sig['bull_count']}/9 | Bear: {sig['bear_count']}/9)"
+        )
+        if (now_ts - state.get("last_status_ts", 0)) >= 1800:
+            state["last_status_ts"] = now_ts
+            send_telegram_message(
+                f"📡 NIFTY ADVANCE PRO SCANNER UPDATE\n"
+                f"⏰ Time: {now_ist().strftime('%I:%M %p IST')}\n"
+                f"📊 Nifty Spot: {spot:.2f} | 15m Trend: {sig['htf_trend']}\n"
+                f"📈 Bull Checks: {sig['bull_count']}/9 | 📉 Bear Checks: {sig['bear_count']}/9\n"
+                f"🛡️ Support: {sr_sm['support']} | 🚧 Resistance: {sr_sm['resistance']}\n"
+                f"ℹ️ Status: Market range-bound — 3+ confirmed checks hote hi OTM + ATM + ITM signal aayega!"
+            )
 
 
 def main():
@@ -540,26 +573,28 @@ def main():
         opt_exchange="NFO",
         interval="FIVE_MINUTE",
     )
-    bot = ProOptionsBot(low_prem_range=(6.0, 10.0), high_prem_range=(10.0, 30.0), min_confirmations=4)
-    last_alert = None
+    bot = ProOptionsBot(
+        otm_range=(6.0, 30.0),
+        atm_range=(70.0, 175.0),
+        itm_range=(175.0, 350.0),
+        min_confirmations=3,
+    )
+    state = load_state()
 
     if "--once" in sys.argv:
-        run_once(trader, bot, last_alert)
+        run_once(trader, bot, state)
+        save_state(state)
         return
 
-    send_telegram_message(f"🤖 Angel One ProOptionsBot online for {trader.index_name}!")
-    print("🚀 Angel One Live Bot + Telegram Alert chal raha hai...")
-
+    send_telegram_message(f"🤖 Advance Pro Options Bot online for {trader.index_name}!")
     while True:
         try:
-            last_alert = run_once(trader, bot, last_alert)
+            run_once(trader, bot, state)
+            save_state(state)
         except KeyboardInterrupt:
-            send_telegram_message("🛑 Angel One ProOptionsBot band kar diya gaya.")
-            print("\n🛑 Bot band kar diya gaya.")
             break
         except Exception as e:
             print(f"⚠️ Error: {e}")
-
         time.sleep(20)
 
 
