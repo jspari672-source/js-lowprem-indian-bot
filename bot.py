@@ -140,7 +140,7 @@ class ProOptionsBot:
         df["macd_signal"] = df["macd"].ewm(span=9, adjust=False).mean()
         df["macd_hist"] = df["macd"] - df["macd_signal"]
 
-        # 4. ATR & ADX (14) - Trend Strength Filter
+        # 4. ATR & ADX (14)
         prev_c = close.shift(1)
         tr = pd.concat([high - low, (high - prev_c).abs(), (low - prev_c).abs()], axis=1).max(axis=1)
         df["atr"] = tr.ewm(alpha=1 / 14, adjust=False).mean()
@@ -180,7 +180,7 @@ class ProOptionsBot:
 
         df["supertrend_dir"] = st_dir
 
-        # 6. Rolling VWAP (20-bar Institutional Benchmark) + Volume Ratio
+        # 6. Rolling VWAP + Volume Ratio
         typical = (high + low + close) / 3.0
         df["vwap"] = (typical * vol).rolling(20).sum() / vol.rolling(20).sum().replace(0, np.nan)
         df["vol_ma20"] = vol.rolling(20).mean()
@@ -223,8 +223,8 @@ class ProOptionsBot:
 
         body = abs(last_row["close"] - last_row["open"])
         candle_range = max(last_row["high"] - last_row["low"], 1e-6)
-        strong_body = (body / candle_range) >= 0.52
-        high_vol = pd.notna(last_row["vol_ratio"]) and last_row["vol_ratio"] >= 1.25
+        strong_body = (body / candle_range) >= 0.50
+        high_vol = pd.notna(last_row["vol_ratio"]) and last_row["vol_ratio"] >= 1.20
 
         smart_money_bias = "NEUTRAL"
         if strong_body and high_vol and last_row["close"] > last_row["open"] and last_row["close"] > last_row["ema_21"]:
@@ -283,19 +283,19 @@ class ProOptionsBot:
             bear_checks.append("MACD Bearish")
 
         # 6. RSI Momentum
-        if 52 <= row["rsi"] <= 75 and row["rsi"] >= prev["rsi"]:
+        if 50 <= row["rsi"] <= 76 and row["rsi"] >= prev["rsi"] - 1.5:
             bull_checks.append(f"RSI ({row['rsi']:.1f})")
-        elif 25 <= row["rsi"] <= 48 and row["rsi"] <= prev["rsi"]:
+        elif 24 <= row["rsi"] <= 50 and row["rsi"] <= prev["rsi"] + 1.5:
             bear_checks.append(f"RSI ({row['rsi']:.1f})")
 
         # 7. ADX Strong Trend (> 18)
         if pd.notna(row["adx"]) and row["adx"] >= 18:
-            if row["close"] > row["open"]:
+            if row["ema_9"] > row["ema_21"]:
                 bull_checks.append(f"ADX Trend ({row['adx']:.1f})")
-            elif row["close"] < row["open"]:
+            elif row["ema_9"] < row["ema_21"]:
                 bear_checks.append(f"ADX Trend ({row['adx']:.1f})")
 
-        # 8. Support / Resistance / Smart Money / Volume
+        # 8. Support / Resistance / Smart Money
         if sr_sm["near_support"] and row["close"] > row["open"]:
             bull_checks.append("Support Bounce")
         if sr_sm["near_resistance"] and row["close"] < row["open"]:
@@ -312,9 +312,9 @@ class ProOptionsBot:
         elif htf_bias == "BEARISH":
             bear_checks.append("15m Trend Bearish")
 
+        # Pullback-safe confirmation (no single-candle block)
         if (
-            row["close"] > row["open"]
-            and len(bull_checks) >= self.min_confirmations
+            len(bull_checks) >= self.min_confirmations
             and len(bull_checks) >= len(bear_checks) + 2
         ):
             return {
@@ -328,8 +328,7 @@ class ProOptionsBot:
             }
 
         if (
-            row["close"] < row["open"]
-            and len(bear_checks) >= self.min_confirmations
+            len(bear_checks) >= self.min_confirmations
             and len(bear_checks) >= len(bull_checks) + 2
         ):
             return {
@@ -361,7 +360,7 @@ class ProOptionsBot:
             sl = round(premium * 0.80, 2)
             t1 = round(premium * 1.28, 2)
             t2 = round(premium * 1.60, 2)
-        else:  # ₹120+ High Delta ATM/ITM
+        else:
             sl = round(premium * 0.84, 2)
             t1 = round(premium * 1.22, 2)
             t2 = round(premium * 1.48, 2)
@@ -511,7 +510,6 @@ class MultiIndexScanner:
         return df.dropna().reset_index(drop=True)
 
     def get_tiered_options(self, cfg: dict, spot_price: float) -> dict:
-        """₹10 se ₹350+ tak 3 Tiers (No ₹5-₹6 kachra premiums)"""
         master = self._get_index_master(cfg)
         step = cfg["step"]
         window = step * 16
@@ -560,7 +558,6 @@ class MultiIndexScanner:
                 if result["CE"] or result["PE"]:
                     return result
 
-        # Fallback realistic strikes (₹28, ₹85, ₹165+)
         atm = int(round(spot_price / float(step)) * step)
         expiry_tag = "WEEKLY"
         if not master.empty:
@@ -616,7 +613,6 @@ def run_once(scanner: MultiIndexScanner, bot: ProOptionsBot, state: dict):
             print(f"⚠️ {idx_name} scan error: {exc}")
             status_lines.append(f"• {idx_name}: Data retry")
 
-    # Har 30 minute par teeno indices ka live status update
     if (now_ts - state.get("last_status_ts", 0)) >= 1800 and status_lines:
         state["last_status_ts"] = now_ts
         summary_msg = (
