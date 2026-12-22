@@ -18,19 +18,19 @@
   "FAST_BAJAJFINSV.NS": 1796282490.452083,
   "SWING_JIOFIN.NS": 1796282490.452083,
   "last_option_ts": 1796283013.177355,
-  "last_status_ts": 1797882823.0939605,
+  "last_status_ts": 1797933561.6808918,
   "signals": {
     "NIFTY": {
-      "key": "NIFTY_PE_25550",
-      "ts": 1797848485.1679296
+      "key": "NIFTY_CE_25450",
+      "ts": 1797933561.6808918
     },
     "BANKNIFTY": {
-      "key": "BANKNIFTY_PE_62900",
-      "ts": 1797882823.0939605
+      "key": "BANKNIFTY_CE_62700",
+      "ts": 1797933561.6808918
     },
     "SENSEX": {
-      "key": "SENSEX_CE_83900",
-      "ts": 1797585756.337854
+      "key": "SENSEX_CE_82800",
+      "ts": 1797933561.6808918
     }
   }
 }
